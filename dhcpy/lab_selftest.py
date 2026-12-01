@@ -9,15 +9,30 @@ import socket
 import sys
 import time
 
-from . import packets
-from .labnet import SERVER_IP, SERVER_PORT, build_components
+from scapy.layers.dhcp import BOOTP
+
+from . import option82, packets
+from .config import Endpoint, Pool, ServerConfig
+from .labnet import RELAY_IP, SERVER_IP, SERVER_PORT, build_components
+from .server import DhcpServer
 
 XID_A = 0xC0FFEE01
 XID_DELAY = 0xC0FFEE02
 XID_RESEND = 0xC0FFEE03
 XID_VLAN20 = 0xC0FFEE04
+XID_INTER_PENDING = 0xC0FFEE11
+XID_INTER_FAST = 0xC0FFEE12
+XID_FAIL_KEPT = 0xC0FFEE13
+XID_AFTER_FAIL = 0xC0FFEE14
 DELAY_SECONDS = 2.0
 ROUNDS = 20
+
+TINY_SERVER_IP = "127.0.1.9"
+TINY_SERVER_PORT = 20090
+TINY_RELAY_PORT = 20091  # nothing listens here; the tiny server's Offers go nowhere
+MAC_PXE1 = "02:00:00:00:00:01"
+MAC_PXE2 = "02:00:00:00:00:02"
+MAC_OTHER = "02:00:00:00:00:09"
 
 
 def wait_for(predicate, timeout=5.0, interval=0.01):
@@ -27,6 +42,21 @@ def wait_for(predicate, timeout=5.0, interval=0.01):
             return True
         time.sleep(interval)
     return predicate()
+
+
+def relayed_discover(xid, mac, vlan=10, binding="A-000001"):
+    """A Discover as the relay would forward it: giaddr set, Option 82 added."""
+    raw = packets.build_discover(xid, packets.mac_to_bytes(mac), "synthetic", relay_requested=False)
+    pkt = BOOTP(raw)
+    return packets.rebuild_relayed(pkt, RELAY_IP, RELAY_IP, option82.encode("A", vlan, binding))
+
+
+def send_raw(payload, host, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.sendto(payload, (host, port))
+    finally:
+        sock.close()
 
 
 class Checks:
@@ -220,6 +250,120 @@ def run(json_out: str | None = None) -> int:
             + ", ".join(f"{l['ip']} ({l['mac']})" for l in leases.get(10, []))
             + " | VLAN 20: "
             + ", ".join(f"{l['ip']} ({l['mac']})" for l in leases.get(20, [])),
+        )
+
+        # --- C11: single free address, first Offer send fails -> released ---
+        # A dedicated server with a one-address pool replays the exact PXE
+        # scenario: the only address must not stay pinned to a MAC whose
+        # Offer never left the server.
+        tiny = DhcpServer(
+            ServerConfig(
+                bind=Endpoint(TINY_SERVER_IP, TINY_SERVER_PORT),
+                server_id=TINY_SERVER_IP,
+                admin=Endpoint("127.0.0.1", 0),
+                relay_port=TINY_RELAY_PORT,
+                pools={
+                    10: Pool(
+                        vlan=10,
+                        cidr="10.10.10.0/24",
+                        pool_start="10.10.10.250",
+                        pool_end="10.10.10.250",
+                        router="10.10.10.1",
+                        domain="vlan10.lab",
+                    )
+                },
+            )
+        )
+        tiny.start()
+        try:
+            tiny.sendfail.arm(1)  # controllable sendto() error, next Offer only
+            send_raw(relayed_discover(0x1CE00001, MAC_PXE1), TINY_SERVER_IP, TINY_SERVER_PORT)
+            wait_for(lambda: tiny.state()["stats"]["send_failed"] == 1, 3)
+            st = tiny.state()
+            released = (
+                st["stats"]["released_after_send_failure"] == 1 and st["leases"][10] == []
+            )
+            send_raw(relayed_discover(0x1CE00002, MAC_PXE2), TINY_SERVER_IP, TINY_SERVER_PORT)
+            wait_for(lambda: tiny.state()["stats"]["offered"] == 1, 3)
+            leases10 = tiny.state()["leases"][10]
+            checks.add(
+                "C11 first-Offer send failure releases the only address",
+                released
+                and len(leases10) == 1
+                and leases10[0]["mac"] == MAC_PXE2
+                and leases10[0]["ip"] == "10.10.10.250",
+                f"send to PXE1 failed -> lease released (released="
+                f"{st['stats']['released_after_send_failure']}, leases after failure: "
+                f"{st['leases'][10]}); next Discover from PXE2 got "
+                f"{leases10 and leases10[0]['ip']}",
+            )
+        finally:
+            tiny.stop()
+
+        # --- C12: zero-delay retransmit answered while an Offer is pending --
+        client.get_port("A").offers.clear()
+        server.delay.arm(1.0)  # one-shot: only the first Discover is delayed
+        client.send_discover("A", XID_INTER_PENDING)
+        wait_for(
+            lambda: any(
+                p["xid"] == f"0x{XID_INTER_PENDING:08x}" for p in relay.state()["pending"]
+            ),
+            2,
+        )
+        # Same MAC, same VLAN, zero-delay retransmit: answered immediately.
+        client.send_discover("A", XID_INTER_FAST)
+        got_fast = wait_for(
+            lambda: any(o["xid"] == f"0x{XID_INTER_FAST:08x}" for o in offers_on(client, "A")),
+            3,
+        )
+        # Other free addresses in the pool are handed out normally meanwhile.
+        binding_a = relay.state()["bindings"]["A"]["binding_id"]
+        offered_before = server.state()["stats"]["offered"]
+        send_raw(relayed_discover(0x1CE00003, MAC_OTHER, binding=binding_a), SERVER_IP, SERVER_PORT)
+        got_other = wait_for(lambda: server.state()["stats"]["offered"] > offered_before, 3)
+        other_offer = [o for o in server.state()["offers"] if o["xid"] == "0x1ce00003"]
+        # The delayed first Offer still arrives afterwards, for the same lease.
+        got_late = wait_for(
+            lambda: any(o["xid"] == f"0x{XID_INTER_PENDING:08x}" for o in offers_on(client, "A")),
+            4,
+        )
+        fast = [o for o in offers_on(client, "A") if o["xid"] == f"0x{XID_INTER_FAST:08x}"]
+        late = [o for o in offers_on(client, "A") if o["xid"] == f"0x{XID_INTER_PENDING:08x}"]
+        checks.add(
+            "C12 zero-delay retransmit answered while first Offer pending",
+            got_fast
+            and got_other
+            and got_late
+            and fast[0]["yiaddr"] == late[0]["yiaddr"]
+            and other_offer
+            and other_offer[0]["yiaddr"] != fast[0]["yiaddr"],
+            f"retransmit got {fast and fast[0]['yiaddr']} immediately, late Offer carried "
+            f"{late and late[0]['yiaddr']} (same lease); other MAC got "
+            f"{other_offer and other_offer[0]['yiaddr']} from the same pool meanwhile",
+        )
+
+        # --- C13: failed retransmission Offer keeps the lease ----------------
+        sendfail_before = server.state()["stats"]["send_failed"]
+        released_before = server.state()["stats"]["released_after_send_failure"]
+        server.sendfail.arm(1)
+        client.send_discover("A", XID_FAIL_KEPT)
+        wait_for(lambda: server.state()["stats"]["send_failed"] > sendfail_before, 3)
+        st = server.state()
+        lease_kept = any(l["mac"] == client.mac_str for l in st["leases"][10])
+        # The failure was one-shot: the next Discover is served normally.
+        client.send_discover("A", XID_AFTER_FAIL)
+        got_next = wait_for(
+            lambda: any(o["xid"] == f"0x{XID_AFTER_FAIL:08x}" for o in offers_on(client, "A")),
+            3,
+        )
+        checks.add(
+            "C13 failed retransmission keeps the lease (Offer already sent)",
+            st["stats"]["released_after_send_failure"] == released_before
+            and lease_kept
+            and got_next,
+            f"send_failed +{st['stats']['send_failed'] - sendfail_before}, "
+            f"released_after_send_failure unchanged at {released_before}, lease for "
+            f"{client.mac_str} kept={lease_kept}, next Discover answered={got_next}",
         )
 
         summary = {

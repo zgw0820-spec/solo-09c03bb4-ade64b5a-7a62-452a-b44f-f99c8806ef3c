@@ -28,6 +28,8 @@ container engine.
 | Web page can **delay the server's reply**, re-bind a VLAN while waiting and re-send immediately | server UI (`:8081`) `POST /api/delay` (one-shot or sticky), client UI proxies `/api/server/delay`, relay UI `POST /api/bind` |
 | Relay **drops the late Offer for the old binding even after switching back to the original VLAN** | binding id (port + generation) inside Option 82 sub-option 1, checked against the *current* binding, not the current VLAN |
 | Each port's **actually received Offers are visible** in the web UI | client UI, "Offers actually received on this port" tables + `/api/lab` |
+| **A failed first Offer send releases the address** instead of stranding it on the MAC | `dhcpy/server.py::LeaseManager.offer_finished`: the lease is freed only when no Offer for the allocation was ever sent and no other Offer is waiting or in flight |
+| Web page can **inject controllable Offer send failures** (one-shot or sticky) | server UI (`:8081`) `POST /api/sendfail`, client UI proxies `/api/server/sendfail`; stats `send_failed` / `released_after_send_failure` |
 | Docker Compose startup | `docker-compose.yml`, `Dockerfile`, `docker/entrypoint.sh` |
 
 ### Option 82 layout used here
@@ -108,14 +110,26 @@ The self-test starts server + relay + client on loopback and checks:
 * **C7/C8** the next Discover after a re-bind gets the current VLAN's pool
 * **C9** a Discover without Option 82 (direct, no relay) is ignored
 * **C10** one cloned MAC holds one lease per VLAN
+* **C11** with a single free address and an injected send failure on the first
+  Offer, the address is released immediately and the next Discover (another
+  MAC) gets it
+* **C12** a zero-delay retransmit from the same MAC is answered while the
+  first Offer is still delayed; the late Offer arrives later for the same
+  lease, and another MAC is served from the pool's remaining free addresses
+* **C13** when an Offer was already sent for the allocation, a failed
+  retransmission keeps the lease (no release), and the next Discover is
+  served normally
 
-Test suite (`tests/`, 45 tests): Option 82 TLV encode/decode incl. malformed
+Test suite (`tests/`, 57 tests): Option 82 TLV encode/decode incl. malformed
 input, Scapy packet round-trips, relay stripping/re-adding Option 82, full
-end-to-end UDP tests, HTTP API tests for all three apps (including the client's
-proxy to the relay/server admin APIs), a static check that every UI button
-points at a routed endpoint, the page `<script>` run under `node` with a DOM
-stub (`node --check` + render assertions), and Compose topology checks that
-parse `docker-compose.yml` and feed its environment blocks through the real
+end-to-end UDP tests, Offer send-failure release/retention logic (pure
+`LeaseManager` tests plus socket-level tests with a one-address pool and
+injected `sendto()` errors), HTTP API tests for all three apps (including
+the client's proxy to the relay/server admin APIs and the send-failure
+controls), a static check that every UI button points at a routed endpoint,
+the page `<script>` run under `node` with a DOM stub (`node --check` +
+render assertions), and Compose topology checks that parse
+`docker-compose.yml` and feed its environment blocks through the real
 config classes (shared giaddr, per-VLAN pools, client→access-port wiring,
 trusted relay/server allow-lists).
 
@@ -129,6 +143,10 @@ trusted relay/server allow-lists).
 * The relay discards any client-supplied Option 82 and replaces it.
 * A re-bind invalidates (and prunes) every pending Discover for that port, so a
   late Offer can never be matched to a request from an older binding.
+* A lease whose first Offer could not be sent (UDP `sendto()` error) is
+  released immediately, unless an Offer for the same allocation already went
+  out or another one is still waiting/in flight — a failed send can no longer
+  strand the last free address on a dead MAC.
 * UDP sockets are bound without `SO_REUSEADDR`, so a second process on the same
   DHCP port fails fast with a clear message instead of silently splitting
   traffic.

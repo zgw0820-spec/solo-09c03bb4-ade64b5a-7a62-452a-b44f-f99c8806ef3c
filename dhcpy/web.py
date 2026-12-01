@@ -7,6 +7,8 @@ GET  /api/health             liveness probe
 POST /api/bind               relay: {"port": "A", "vlan": 20}
 POST /api/delay              server: {"seconds": 8, "sticky": false}
 POST /api/delay/clear        server: cancel the pending delay
+POST /api/sendfail           server: {"times": 1, "sticky": false} - inject Offer send failures
+POST /api/sendfail/clear     server: cancel the injected send failures
 POST /api/reset              server: drop all leases
 POST /api/client/discover    client: {"port": "A", "xid": "0xC0FFEE01", "vlan": 10}
 POST /api/client/concurrent  client: {"xid": "0xC0FFEE01"} - both ports at once
@@ -15,6 +17,8 @@ GET  /api/lab                client: aggregated {client, relay, server} state
 POST /api/relay/bind         client -> relay: proxy to the relay's /api/bind
 POST /api/server/delay       client -> server: proxy to /api/delay
 POST /api/server/delay/clear client -> server: proxy to /api/delay/clear
+POST /api/server/sendfail    client -> server: proxy to /api/sendfail
+POST /api/server/sendfail/clear client -> server: proxy to /api/sendfail/clear
 POST /api/server/reset       client -> server: proxy to /api/reset
 """
 
@@ -59,7 +63,7 @@ PAGE = """<!doctype html>
 <script>
 const ROLE = "__ROLE__";
 function v(id) { return document.getElementById(id).value; }
-function check(id) { return document.getElementById(id).checked; }
+function check(id) { const el = document.getElementById(id); return el ? el.checked : false; }
 function fmtTs(ts) { return ts ? new Date(ts*1000).toLocaleTimeString() : ''; }
 async function api(path, body) {
   const opts = body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)};
@@ -89,6 +93,11 @@ function renderControls() {
       + B + '<button data-act="server-delay" data-url="/api/delay">Arm delay</button>'
       + B + '<button data-act="server-delay-clear" data-url="/api/delay/clear">Clear delay</button>'
       + B + '<button data-act="server-reset" data-url="/api/reset">Reset leases</button></div>'
+      + '<div class="row">fail Offer sends <input id="sendfail-n" type="number" min="1" max="100" step="1" value="1" style="width:4.5rem"> time(s)'
+      + ' <label><input id="sendfail-sticky" type="checkbox"> sticky</label>'
+      + B + '<button data-act="server-sendfail" data-url="/api/sendfail">Arm send failure</button>'
+      + B + '<button data-act="server-sendfail-clear" data-url="/api/sendfail/clear">Clear send failure</button>'
+      + '<span class="muted">injected sendto() errors: a failed first Offer releases the address</span></div>'
       + '<div class="muted">server-side delay: the Offer is sent on a timer, so the relay can be re-bound meanwhile</div>';
   }
   return '<div class="card"><div class="row">'
@@ -102,6 +111,11 @@ function renderControls() {
     + B + '<button data-act="server-delay" data-url="/api/server/delay">Arm server delay</button>'
     + B + '<button data-act="server-delay-clear" data-url="/api/server/delay/clear">Clear delay</button>'
     + '</div><div class="row">'
+    + 'fail server Offer sends <input id="sendfail-n" type="number" min="1" max="100" step="1" value="1" style="width:4.5rem"> time(s)'
+    + ' <label><input id="sendfail-sticky" type="checkbox"> sticky</label>'
+    + B + '<button data-act="server-sendfail" data-url="/api/server/sendfail">Arm send failure</button>'
+    + B + '<button data-act="server-sendfail-clear" data-url="/api/server/sendfail/clear">Clear send failure</button>'
+    + '</div><div class="row">'
     + 're-bind relay port <select id="bind-port"><option>A</option><option>B</option></select>'
     + ' to VLAN <select id="bind-vlan"><option>10</option><option>20</option></select>'
     + B + '<button data-act="relay-bind" data-url="/api/relay/bind">Apply binding</button>'
@@ -111,6 +125,7 @@ function renderControls() {
 function actionPayload(act) {
   if (act === 'relay-bind') return {port: v('bind-port'), vlan: +v('bind-vlan')};
   if (act === 'server-delay') return {seconds: +v('delay-s'), sticky: check('delay-sticky')};
+  if (act === 'server-sendfail') return {times: +v('sendfail-n'), sticky: check('sendfail-sticky')};
   if (act === 'discover') return {port: v('d-port'), xid: v('d-xid')};
   if (act === 'concurrent') return {xid: v('d-xid')};
   return {};
@@ -164,13 +179,15 @@ function serverSection(s) {
   for (const list of Object.values(s.leases || {})) for (const l of list) leases.push(l);
   h += '<h2>Leases</h2>' + table(leases, [
     ['VLAN', x => x.vlan], ['IP', x => x.ip], ['MAC', x => x.mac], ['binding', x => x.binding],
-    ['xid', x => x.xid], ['pool', x => x.pool]
+    ['xid', x => x.xid], ['pool', x => x.pool],
+    ['Offers sent', x => x.offers_sent], ['Offers pending', x => x.offers_pending]
   ]);
   h += '<h2>Offers sent</h2>' + table(s.offers, [
     ['time', x => fmtTs(x.ts)], ['xid', x => x.xid], ['VLAN', x => x.vlan], ['binding', x => x.binding],
     ['yiaddr', x => x.yiaddr], ['to relay', x => x.relay], ['delay s', x => x.delay]
   ]);
   h += '<h2>Delay</h2><div class="muted">' + JSON.stringify(s.delay) + '</div>';
+  h += '<h2>Send failure injection</h2><div class="muted">' + JSON.stringify(s.sendfail) + '</div>';
   return h;
 }
 function statsLine(s) {
@@ -322,6 +339,22 @@ def create_app(
             core.delay.clear()
             return {"ok": True, "delay": core.delay.state()}
 
+        @app.post("/api/sendfail")
+        @guarded
+        def sendfail():
+            data = request.get_json(silent=True) or {}
+            times = int(data.get("times", 1))
+            if not 1 <= times <= 100:
+                raise ValueError("times must be between 1 and 100")
+            core.sendfail.arm(times, sticky=bool(data.get("sticky", False)))
+            return {"ok": True, "sendfail": core.sendfail.state()}
+
+        @app.post("/api/sendfail/clear")
+        @guarded
+        def sendfail_clear():
+            core.sendfail.clear()
+            return {"ok": True, "sendfail": core.sendfail.state()}
+
         @app.post("/api/reset")
         @guarded
         def reset():
@@ -397,6 +430,17 @@ def create_app(
         @guarded
         def server_delay_clear():
             return post_json(server_url, "/api/delay/clear", {})
+
+        @app.post("/api/server/sendfail")
+        @guarded
+        def server_sendfail():
+            data = request.get_json(silent=True) or {}
+            return post_json(server_url, "/api/sendfail", data)
+
+        @app.post("/api/server/sendfail/clear")
+        @guarded
+        def server_sendfail_clear():
+            return post_json(server_url, "/api/sendfail/clear", {})
 
         @app.post("/api/server/reset")
         @guarded

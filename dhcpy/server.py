@@ -31,6 +31,10 @@ class Lease:
     binding: str | None
     pool: str
     granted_at: float
+    # Offers for this allocation that were handed to the socket successfully.
+    offers_sent: int = 0
+    # Offers still waiting on a delay timer or being sent right now.
+    offers_pending: int = 0
 
 
 @dataclass
@@ -44,14 +48,24 @@ class ServerLogEntry:
 
 
 class LeaseManager:
+    """Address ownership per (VLAN, MAC).
+
+    Every successful ``allocate()`` reserves exactly one Offer attempt:
+    ``offers_pending`` is incremented under the lock and the caller must
+    report the attempt's outcome with ``offer_finished()`` exactly once.
+    A lease whose first Offer could not be sent - and which has no other
+    Offer waiting or in flight - is released immediately so the address can
+    serve the next Discover instead of staying pinned to a dead MAC.
+    """
+
     def __init__(self, pools):
         self._pools = pools
         self._leases: dict[int, dict[str, Lease]] = {vlan: {} for vlan in pools}
         self._by_client: dict[tuple[int, str], Lease] = {}
         self._lock = threading.Lock()
 
-    def allocate(self, vlan: int, mac: str, xid: int, binding: str | None) -> tuple[str, str] | None:
-        """Return (ip, pool_name) or None when the VLAN pool is exhausted/unknown."""
+    def allocate(self, vlan: int, mac: str, xid: int, binding: str | None) -> Lease | None:
+        """Return the Lease for (vlan, mac), or None when the pool is exhausted/unknown."""
         with self._lock:
             pool = self._pools.get(vlan)
             if pool is None:
@@ -62,7 +76,8 @@ class LeaseManager:
                 # Same client, same VLAN: renew the same address (idempotent retransmit).
                 existing.xid = xid
                 existing.binding = binding
-                return existing.ip, existing.pool
+                existing.offers_pending += 1
+                return existing
             used = set(self._leases[vlan].keys())
             for offset in range(pool.capacity):
                 candidate = str(
@@ -78,11 +93,37 @@ class LeaseManager:
                     binding=binding,
                     pool=f"vlan{vlan}",
                     granted_at=time.time(),
+                    offers_pending=1,
                 )
                 self._leases[vlan][candidate] = lease
                 self._by_client[key] = lease
-                return candidate, lease.pool
+                return lease
             return None
+
+    def offer_finished(self, lease: Lease, success: bool) -> bool:
+        """Record the outcome of one Offer send attempt for ``lease``.
+
+        Returns True when the lease was released: the send failed, no Offer
+        for this allocation was ever sent successfully, and no other Offer is
+        still waiting on a timer or being sent.  When a previous Offer did go
+        out, or another Offer is still pending, the address stays owned.
+        """
+        with self._lock:
+            if lease.offers_pending > 0:
+                lease.offers_pending -= 1
+            if success:
+                lease.offers_sent += 1
+                return False
+            if lease.offers_sent > 0 or lease.offers_pending > 0:
+                return False
+            key = (lease.vlan, lease.mac)
+            if self._by_client.get(key) is not lease:
+                # Already released/reset, or a newer allocation owns the key.
+                return False
+            del self._by_client[key]
+            if self._leases.get(lease.vlan, {}).get(lease.ip) is lease:
+                del self._leases[lease.vlan][lease.ip]
+            return True
 
     def release(self, vlan: int, mac: str) -> bool:
         with self._lock:
@@ -119,6 +160,8 @@ class LeaseManager:
             "binding": lease.binding,
             "pool": lease.pool,
             "granted_at": lease.granted_at,
+            "offers_sent": lease.offers_sent,
+            "offers_pending": lease.offers_pending,
         }
 
 
@@ -155,11 +198,50 @@ class DelayController:
             return {"one_shot": self._one_shot, "sticky": self._sticky}
 
 
+class SendFailController:
+    """Inject UDP send failures for Offers: one-shot (next N sends) or sticky.
+
+    A test hook for rehearsing sendto() errors deterministically: the injected
+    failure takes exactly the same path as a real OSError from the socket.
+    """
+
+    def __init__(self):
+        self._remaining: int = 0
+        self._sticky: bool = False
+        self._lock = threading.Lock()
+
+    def arm(self, times: int = 1, sticky: bool = False) -> None:
+        with self._lock:
+            if sticky:
+                self._sticky = True
+            else:
+                self._remaining = max(0, min(int(times), 100))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._remaining = 0
+            self._sticky = False
+
+    def consume(self) -> bool:
+        with self._lock:
+            if self._sticky:
+                return True
+            if self._remaining > 0:
+                self._remaining -= 1
+                return True
+            return False
+
+    def state(self) -> dict:
+        with self._lock:
+            return {"remaining": self._remaining, "sticky": self._sticky}
+
+
 class DhcpServer:
     def __init__(self, config: ServerConfig):
         self.config = config
         self.leases = LeaseManager(config.pools)
         self.delay = DelayController(config.default_delay)
+        self.sendfail = SendFailController()
         self.log: deque[ServerLogEntry] = deque(maxlen=500)
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
@@ -174,6 +256,8 @@ class DhcpServer:
             "unknown_vlan": 0,
             "exhausted": 0,
             "bad_packet": 0,
+            "send_failed": 0,
+            "released_after_send_failure": 0,
         }
         self._offers: deque[dict] = deque(maxlen=200)
 
@@ -264,13 +348,13 @@ class DhcpServer:
             self._record("drop", f"xid=0x{parsed.xid:08x}: no pool for VLAN {vlan!r}")
             return None
 
-        allocated = self.leases.allocate(vlan, parsed.client_mac, parsed.xid, info["binding"])
-        if allocated is None:
+        lease = self.leases.allocate(vlan, parsed.client_mac, parsed.xid, info["binding"])
+        if lease is None:
             with self._lock:
                 self.stats["exhausted"] += 1
             self._record("drop", f"xid=0x{parsed.xid:08x}: VLAN {vlan} pool exhausted")
             return None
-        ip, pool_name = allocated
+        ip, pool_name = lease.ip, lease.pool
 
         delay = self.delay.consume()
         self._record(
@@ -283,7 +367,7 @@ class DhcpServer:
             # Do not block the receive loop: the Offer is sent on a timer, which is
             # what gives the operator time to re-bind the relay port meanwhile.
             timer = threading.Timer(
-                delay, self._send_offer, args=(parsed, ip, relay_info, vlan, pool_name, delay)
+                delay, self._send_offer, args=(parsed, lease, relay_info, vlan, pool_name, delay)
             )
             timer.daemon = True
             with self._lock:
@@ -291,13 +375,14 @@ class DhcpServer:
             timer.start()
             return None
 
-        return self._send_offer(parsed, ip, relay_info, vlan, pool_name, 0.0)
+        return self._send_offer(parsed, lease, relay_info, vlan, pool_name, 0.0)
 
-    def _send_offer(self, parsed, ip: str, relay_info: bytes, vlan: int, pool_name: str, delay: float) -> bytes | None:
+    def _send_offer(self, parsed, lease: Lease, relay_info: bytes, vlan: int, pool_name: str, delay: float) -> bytes | None:
         for timer in list(self._timers):
             if not timer.is_alive():
                 self._timers.discard(timer)
         pool = self.config.pools[vlan]
+        ip = lease.ip
         offer = packets.build_offer(
             parsed, server_ip=self.config.server_id, yiaddr=ip, pool=pool, relay_info=relay_info
         )
@@ -306,12 +391,31 @@ class DhcpServer:
             if parsed.giaddr != "0.0.0.0"
             else ("255.255.255.255", 68)
         )
+        sent = False
         if self._sock is not None and self._running:
             try:
+                if self.sendfail.consume():
+                    raise OSError("send failure injected via /api/sendfail")
                 self._sock.sendto(offer, dest)
+                sent = True
             except OSError as exc:
+                with self._lock:
+                    self.stats["send_failed"] += 1
                 self._record("error", f"send to relay {dest[0]}:{dest[1]} failed: {exc}")
-                return None
+        released = self.leases.offer_finished(lease, success=sent)
+        if not sent:
+            if released:
+                # First Offer for this allocation never went out and no other
+                # Offer is waiting or in flight: free the address right away
+                # so the next Discover can use it.
+                with self._lock:
+                    self.stats["released_after_send_failure"] += 1
+                self._record(
+                    "release",
+                    f"xid=0x{parsed.xid:08x} mac={lease.mac} vlan={vlan}: released {lease.ip} "
+                    f"back to pool {pool_name} (first Offer could not be sent)",
+                )
+            return None
         with self._lock:
             self.stats["offered"] += 1
             self._offers.append(
@@ -363,6 +467,7 @@ class DhcpServer:
                 for p in self.config.pools.values()
             ],
             "delay": self.delay.state(),
+            "sendfail": self.sendfail.state(),
             "leases": self.leases.snapshot(),
             "offers": offers,
             "stats": stats,

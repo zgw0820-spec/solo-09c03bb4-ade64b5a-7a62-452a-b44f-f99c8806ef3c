@@ -85,7 +85,7 @@ class UiTests(unittest.TestCase):
     def test_control_buttons_hit_existing_routes(self):
         expected = {
             "relay": {"/api/bind"},
-            "server": {"/api/delay", "/api/delay/clear", "/api/reset"},
+            "server": {"/api/delay", "/api/delay/clear", "/api/reset", "/api/sendfail", "/api/sendfail/clear"},
             "client": {
                 "/api/client/discover",
                 "/api/client/concurrent",
@@ -93,6 +93,8 @@ class UiTests(unittest.TestCase):
                 "/api/relay/bind",
                 "/api/server/delay",
                 "/api/server/delay/clear",
+                "/api/server/sendfail",
+                "/api/server/sendfail/clear",
             },
         }
         for role, urls in expected.items():
@@ -167,9 +169,10 @@ global.alert = function(msg){ throw new Error('alert: ' + msg); };
             "server": {
                 "role": "server",
                 "pools": [{"vlan": 10, "cidr": "10.10.10.0/24", "range": "10.10.10.100-10.10.10.199", "router": "10.10.10.1", "domain": "vlan10.lab", "lease_time": 300, "tftp": "10.255.255.10"}],
-                "leases": {"10": [{"vlan": 10, "ip": "10.10.10.100", "mac": "02:00:00:aa:bb:cc", "binding": "A-000001", "xid": "0x1", "pool": "vlan10"}]},
+                "leases": {"10": [{"vlan": 10, "ip": "10.10.10.100", "mac": "02:00:00:aa:bb:cc", "binding": "A-000001", "xid": "0x1", "pool": "vlan10", "offers_sent": 1, "offers_pending": 0}]},
                 "offers": [],
                 "delay": {"one_shot": None, "sticky": 0.0},
+                "sendfail": {"remaining": 0, "sticky": False},
                 "stats": {"offered": 0},
                 "log": [],
             },

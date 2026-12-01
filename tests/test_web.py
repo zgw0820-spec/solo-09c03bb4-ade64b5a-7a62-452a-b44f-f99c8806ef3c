@@ -78,6 +78,21 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(client.post("/api/delay", json={"seconds": -1}).status_code, 400)
         self.assertEqual(client.post("/api/delay", json={"seconds": 61}).status_code, 400)
 
+    def test_server_sendfail_endpoint(self):
+        client = self.server_app.test_client()
+        body = client.post("/api/sendfail", json={"times": 2}).get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(self.server.sendfail.state(), {"remaining": 2, "sticky": False})
+        self.assertTrue(client.post("/api/sendfail", json={"sticky": True}).get_json()["ok"])
+        self.assertTrue(self.server.sendfail.state()["sticky"])
+        self.assertTrue(client.post("/api/sendfail/clear", json={}).get_json()["ok"])
+        self.assertEqual(self.server.sendfail.state(), {"remaining": 0, "sticky": False})
+
+    def test_server_sendfail_bounds(self):
+        client = self.server_app.test_client()
+        self.assertEqual(client.post("/api/sendfail", json={"times": 0}).status_code, 400)
+        self.assertEqual(client.post("/api/sendfail", json={"times": 101}).status_code, 400)
+
     def test_client_discover_and_state(self):
         client = self.client_app.test_client()
         response = client.post("/api/client/discover", json={"port": "A", "xid": "0xCAFE0001"})
@@ -148,6 +163,12 @@ class LabProxyTests(unittest.TestCase):
             self.assertEqual(relay.state()["bindings"]["A"]["vlan"], 20)
             self.assertTrue(test_client.post("/api/server/delay", json={"seconds": 1}).get_json()["ok"])
             self.assertEqual(server.delay.state()["one_shot"], 1)
+            self.assertTrue(
+                test_client.post("/api/server/sendfail", json={"times": 1}).get_json()["ok"]
+            )
+            self.assertEqual(server.sendfail.state()["remaining"], 1)
+            self.assertTrue(test_client.post("/api/server/sendfail/clear", json={}).get_json()["ok"])
+            self.assertEqual(server.sendfail.state()["remaining"], 0)
             lab = test_client.get("/api/lab").get_json()
             self.assertEqual(lab["errors"], [])
             self.assertEqual(lab["relay"]["bindings"]["A"]["vlan"], 20)
