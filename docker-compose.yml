@@ -1,0 +1,130 @@
+name: dhcp-relay-lab
+
+# Topology
+# --------
+#   srvnet   172.30.0.0/24 : DHCP server <-> relay (shared relay address / giaddr)
+#   vlana    172.31.10.0/24: relay access port A  (VLAN 10)
+#   vlanb    172.31.20.0/24: relay access port B  (VLAN 20)
+#
+# Both access ports relay through the SAME relay address 172.30.0.3, which is
+# exactly the ambiguous situation the lab is about: the DHCP server can only
+# tell the VLANs apart from the Option 82 that the relay inserts.
+
+services:
+  server:
+    build: .
+    image: dhcp-relay-lab:latest
+    container_name: dhcp-server
+    environment:
+      ROLE: server
+      SERVER_BIND_IP: 172.30.0.2
+      SERVER_PORT: "67"
+      SERVER_ID: 172.30.0.2
+      SERVER_RELAY_PORT: "67"
+      # Only trust Option 82 that arrives via the lab relay's shared address.
+      SERVER_TRUSTED_RELAYS: 172.30.0.3
+      ADMIN_BIND: 0.0.0.0
+      ADMIN_PORT: "8081"
+    networks:
+      srvnet:
+        ipv4_address: 172.30.0.2
+    restart: unless-stopped
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://172.30.0.2:8081/api/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  relay:
+    build: .
+    image: dhcp-relay-lab:latest
+    container_name: dhcp-relay
+    environment:
+      ROLE: relay
+      RELAY_GIADDR_IP: 172.30.0.3
+      RELAY_GIADDR_PORT: "67"
+      RELAY_GIADDR_VALUE: 172.30.0.3
+      SERVER_HOST: 172.30.0.2
+      SERVER_PORT: "67"
+      RELAY_ACCESS_PORTS: >-
+        [{"name":"A","bind_ip":"172.31.10.2","bind_port":67,"vlan":10},
+         {"name":"B","bind_ip":"172.31.20.2","bind_port":67,"vlan":20}]
+      RELAY_ALLOWED_VLANS: "10,20"
+      # Only accept Offers from the lab DHCP server.
+      RELAY_ALLOWED_SERVERS: "172.30.0.2"
+      RELAY_PORT_A_VLAN: "10"
+      RELAY_PORT_B_VLAN: "20"
+      ADMIN_BIND: 0.0.0.0
+      ADMIN_PORT: "8082"
+      SERVER_ADMIN_URL: http://172.30.0.2:8081
+    depends_on:
+      server:
+        condition: service_healthy
+    networks:
+      srvnet:
+        ipv4_address: 172.30.0.3
+      vlana:
+        ipv4_address: 172.31.10.2
+      vlanb:
+        ipv4_address: 172.31.20.2
+    restart: unless-stopped
+    ports:
+      - "8082:8082"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://172.30.0.3:8082/api/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  client:
+    build: .
+    image: dhcp-relay-lab:latest
+    container_name: dhcp-client
+    environment:
+      ROLE: client
+      CLIENT_MAC: 02:00:00:aa:bb:cc
+      CLIENT_HOSTNAME: pxe-clone
+      CLIENT_PORTS: >-
+        [{"name":"A","bind_ip":"172.31.10.3","bind_port":68,"relay_ip":"172.31.10.2","vlan":10},
+         {"name":"B","bind_ip":"172.31.20.3","bind_port":68,"relay_ip":"172.31.20.2","vlan":20}]
+      WEB_BIND: 0.0.0.0
+      WEB_PORT: "8080"
+      RELAY_ADMIN_URL: http://172.30.0.3:8082
+      SERVER_ADMIN_URL: http://172.30.0.2:8081
+    depends_on:
+      relay:
+        condition: service_healthy
+    networks:
+      srvnet:
+        ipv4_address: 172.30.0.4
+      vlana:
+        ipv4_address: 172.31.10.3
+      vlanb:
+        ipv4_address: 172.31.20.3
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://172.30.0.4:8080/api/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+networks:
+  srvnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  vlana:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.10.0/24
+  vlanb:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.20.0/24
